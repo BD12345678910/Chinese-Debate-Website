@@ -301,6 +301,9 @@ export default function Writing() {
   const lastSentRef = useRef<{ title: string; content: string } | null>(null);
   const saveTimerRef = useRef<number | null>(null);
   const evalTimerRef = useRef<number | null>(null);
+  // Timestamp of the most recent local keystroke. Used to defer remote peer
+  // updates so they don't clobber the cursor / unsaved text mid-typing.
+  const lastLocalEditAtRef = useRef<number>(0);
   const acRef = useRef<typeof autocomplete>(null);
   acRef.current = autocomplete;
   const tasksContainerRef = useRef<HTMLDivElement | null>(null);
@@ -353,6 +356,7 @@ export default function Writing() {
     },
     content: "",
     onUpdate: ({ editor }) => {
+      lastLocalEditAtRef.current = Date.now();
       const md = editor.storage.markdown.getMarkdown() as string;
       setContent(md);
       updateAutocomplete(editor);
@@ -490,10 +494,34 @@ export default function Writing() {
           lastSentRef.current = { title: nextTitle, content: nextContent };
           if (typeof msg.title === "string") setTitle(msg.title);
           if (typeof msg.content === "string" && editor) {
-            const wasFocused = editor.isFocused;
-            editor.commands.setContent(msg.content, false);
-            if (wasFocused) editor.commands.focus("end");
-            setContent(msg.content);
+            // The editor renders parsed markdown, so compare against the live
+            // editor markdown — not against React state — to decide whether
+            // anything actually changed for the viewer. Skipping when equal
+            // avoids tearing down + re-rendering the entire ProseMirror doc
+            // (and the cursor / selection inside it) on every echo.
+            const currentMd = (editor.storage.markdown.getMarkdown() as string) ?? "";
+            // Defer remote content while the user is mid-keystroke. Their own
+            // autosave will overwrite the server within ~1s anyway (last-write-
+            // wins semantics), so dropping this echo only avoids clobbering
+            // unsaved local edits and the caret.
+            const userTypingNow =
+              editor.isFocused
+              && (Date.now() - lastLocalEditAtRef.current) < 1500;
+            if (currentMd !== msg.content && !userTypingNow) {
+              // Preserve the local selection across the swap. We deliberately
+              // do NOT call editor.commands.focus("end") any more — that was
+              // yanking the caret to the bottom of the document on every peer
+              // keystroke and stealing focus from buttons the user was about
+              // to click.
+              const { from, to } = editor.state.selection;
+              editor.commands.setContent(msg.content, false);
+              const docSize = editor.state.doc.content.size;
+              editor.commands.setTextSelection({
+                from: Math.min(from, docSize),
+                to: Math.min(to, docSize),
+              });
+              setContent(msg.content);
+            }
           }
           if (Object.prototype.hasOwnProperty.call(msg, "authorship")) {
             setAuthorship(msg.authorship ?? null);
@@ -537,7 +565,14 @@ export default function Writing() {
           setSavingState("saved");
         } catch (e) { setErr((e as Error).message); setSavingState("idle"); }
       }
-      setDocs((d) => d.map((x) => (x.id === doc.id ? { ...x, title, updated_at: new Date().toISOString() } : x)));
+      // Only touch the sidebar list when the title actually changed. The
+      // sidebar doesn't render updated_at, so rewriting the array on every
+      // keystroke just churned every doc-list <li> for nothing.
+      setDocs((d) => {
+        const cur = d.find((x) => x.id === doc.id);
+        if (!cur || cur.title === title) return d;
+        return d.map((x) => (x.id === doc.id ? { ...x, title } : x));
+      });
     }, AUTOSAVE_MS);
     return () => { if (saveTimerRef.current) window.clearTimeout(saveTimerRef.current); };
     // eslint-disable-next-line react-hooks/exhaustive-deps

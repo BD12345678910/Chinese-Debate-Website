@@ -6,6 +6,7 @@ doesn't stall on the ~2GB model load.
 from __future__ import annotations
 
 import logging
+import os
 import threading
 import time
 from typing import Iterable
@@ -22,6 +23,13 @@ _lock = threading.Lock()
 
 
 def _build_model():
+    # Honor HF_OFFLINE before importing sentence_transformers / huggingface_hub:
+    # the env vars are read at module import time, so flipping them after the
+    # import is too late.
+    if settings.hf_offline:
+        os.environ.setdefault("HF_HUB_OFFLINE", "1")
+        os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
+
     from sentence_transformers import SentenceTransformer
 
     device = settings.embedding_device

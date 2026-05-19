@@ -39,11 +39,27 @@ class Settings(BaseSettings):
     # to boot but avoids the first-request stall users see otherwise.
     preload_local_models: bool = True
 
+    # When True, skip every HuggingFace network round-trip and load the whisper
+    # + BGE-M3 weights from the local cache only (default ~/.cache/huggingface).
+    # Required when huggingface.co is unreachable from this machine; also a
+    # nice latency win even when reachable, since otherwise both libraries poll
+    # the hub for revision metadata on every cold start. Models must already
+    # have been downloaded once (run a fetch on a machine that can reach HF, or
+    # mount the cache from elsewhere).
+    hf_offline: bool = False
+
     jwt_secret: str = "dev-secret-change-me"
     jwt_algorithm: str = "HS256"
     jwt_expire_hours: int = 24 * 7
 
     cors_origins: list[str] = ["http://localhost:5173"]
+
+    # Proxy used only for outbound web search (the DuckDuckGo HTML endpoint).
+    # html.duckduckgo.com is blocked from mainland China without a proxy, so
+    # set this to e.g. socks5://127.0.0.1:33211 or http://127.0.0.1:7890 if
+    # the host can't reach DDG directly. DeepSeek + HuggingFace traffic is not
+    # routed through this; configure those via their own env vars if needed.
+    search_proxy: str = ""
 
 
 settings = Settings()

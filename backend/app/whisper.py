@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import threading
 import time
 from pathlib import Path
@@ -26,6 +27,13 @@ _lock = threading.Lock()
 
 
 def _build_model():
+    # Honor HF_OFFLINE before importing huggingface_hub (faster-whisper pulls it
+    # in transitively to fetch model metadata). Setting the env vars after the
+    # import is a no-op.
+    if settings.hf_offline:
+        os.environ.setdefault("HF_HUB_OFFLINE", "1")
+        os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
+
     try:
         from faster_whisper import WhisperModel
     except ImportError as e:
@@ -48,10 +56,15 @@ def _build_model():
         except ImportError:
             pass  # faster-whisper would have failed above
 
-    log.info("Loading faster-whisper model=%s device=%s compute=%s",
-             settings.whisper_model, device, compute)
+    log.info("Loading faster-whisper model=%s device=%s compute=%s offline=%s",
+             settings.whisper_model, device, compute, settings.hf_offline)
     t0 = time.time()
-    model = WhisperModel(settings.whisper_model, device=device, compute_type=compute)
+    model = WhisperModel(
+        settings.whisper_model,
+        device=device,
+        compute_type=compute,
+        local_files_only=settings.hf_offline,
+    )
     log.info("faster-whisper ready in %.1fs", time.time() - t0)
     return model
 

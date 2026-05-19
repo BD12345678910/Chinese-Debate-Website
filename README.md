@@ -8,11 +8,20 @@ Built around the [`Chinese_Debate_Documents`](https://github.com/BD12345678910/C
 
 - **Browse / search**: full-text + semantic search over the debate corpus. Per-debate detail view shows structured sections (一辩立论 / 二辩驳论 / 质询 / 自由辩论 / 结辩 …) extracted from the transcript, plus a definitions panel with hover-tooltips on every term defined by either side.
 - **Script generation**: four modes — `outline`, `evidence`, `argument-to-script` (`a2s`), `brainstorm` — backed by DeepSeek + RAG. Evidence mode verifies every excerpt against the source transcript before showing it, so quotations always exist in the corpus.
-- **Schedule**: competition manager with auto prep blocks (T-7d / T-3d / T-1d) on a FullCalendar view.
+- **日历 (Calendar)**: month-view **heatmap** — each cell is shaded by how many things are due that day (competitions, prep blocks, document tasks). Today's cell carries a `TODAY` badge; clicking any day opens a list of its events, and clicking an event opens its detail / jump-to-document. Competitions still auto-generate prep blocks at T-7d / T-3d / T-1d.
 - **Practice**:
   - *Free practice* — record (or upload) a speech in the browser; faster-whisper transcribes it locally; DeepSeek scores clarity / argument / structure (1-5) and emits per-character annotations limited to a small set of categories: redundancy, contradiction, vague phrasing, and logical fallacies. Wording / typo / pronunciation feedback is suppressed since the transcript comes from STT.
   - *Rebuttal practice* — server hands the user a random 一辩立论 from the corpus; user has 2 minutes to rebut it; rebuttal is graded on relevance / argument / structure with annotations also covering 偏题 (irrelevant) and 削弱替代反驳 (mitigation-instead-of-rebuttal).
-- **Writing**: real-time collaborative document editor (TipTap + WebSocket, last-write-wins) with **per-character authorship coloring** — every character is underlined in its author's color, and each line's right gutter shows the dominant author. Includes share links (view / edit), in-document task lists, and AI tools for summarize / organize / evaluate / counter-argument / evidence search.
+- **写稿 (Writing)**: real-time collaborative document editor (TipTap + WebSocket, last-write-wins) with **per-character authorship coloring** — every character is underlined in its author's color, and each line's right gutter shows the dominant author. Plus:
+  - Multi-document sidebar (foldable) showing both owned and shared-with-me docs; opening a share link auto-registers the visitor as a collaborator.
+  - Share links with view / edit permission; view-only collaborators can still see live edits.
+  - Auto-generated table of contents from headings, with click-to-jump.
+  - VS-Code-style word-frequency autocomplete (Chinese 2-4-gram + Latin tokens) that learns from the current document.
+  - In-document task panel with `@`-mention autocomplete and natural-language parsing (`@alice 整理立论 -ddl 2026-05-30`). Tasks with deadlines also surface on the calendar.
+  - AI slash-commands: `/搜证据`, `/反驳`, `/反方论点`, plus toolbar buttons for summarize, organize, and 写作建议 (paragraph-level evaluation that highlights problem spans and offers one-click rewrites).
+  - Export to `.md` (raw markdown) or PDF (print-to-PDF via a stripped preview tab).
+  - Every new account gets a read-only demo document that walks through the features.
+- **Bug reports**: a collapsible widget in the bottom-left corner of every page lets any user (signed-in or not) file a bug — captures the current path, optional email, and the message; stored server-side for triage.
 - **About** — credits and contributor list (`/about`).
 
 ## Stack
@@ -124,10 +133,15 @@ backend/
     config.py               Settings via pydantic-settings (env vars)
     db.py                   SQLite + sqlite-vec; idempotent schema bootstrap
     auth.py                 bcrypt + JWT; current_user dependency
-    deepseek.py             DeepSeek chat wrapper (incl. JSON mode)
+    deepseek.py             DeepSeek chat wrapper. JSON mode falls back to a
+                            stack-tracking repair pass that closes brackets on
+                            responses truncated at max_tokens, so every
+                            chat_json caller (outline / evidence / evaluate /
+                            counter-arguments / ...) survives partial output.
     whisper.py              Local faster-whisper STT wrapper (VAD + no-VAD retry)
     embeddings.py           BGE-M3 lazy singleton
     authorship.py           Per-character authorship diff (LCP/LCS bracketing)
+    demo_doc.py             Idempotent seeder for the per-account tutorial doc
     models.py               Pydantic request/response models
     routers/
       debates.py            Debate corpus search + CRUD
@@ -164,8 +178,9 @@ frontend/
       Browse.tsx            Search + filter + detail
       Records.tsx           CRUD form
       Practice.tsx          MediaRecorder + audio upload + results + history
-      Schedule.tsx          FullCalendar + form
-      Writing.tsx           TipTap collaborative editor
+      Schedule.tsx          FullCalendar heatmap + day-list modal + form
+      Writing.tsx           TipTap collaborative editor (slash commands,
+                            @-mention task panel, autocomplete, TOC, export)
       About.tsx             About / contributors
 ```
 
@@ -211,3 +226,4 @@ Cost: ~$1-2 in DeepSeek tokens for the full corpus (markers-only output is small
 - BGE-M3 first run downloads ~2 GB to `HF_HOME`. On Railway this is persisted to the volume so subsequent boots are fast.
 - `script_sessions` enables multi-turn `argument2Script` (a2s) chats — backend asks clarifying questions, frontend re-POSTs with answers.
 - Real-time co-editing uses last-write-wins semantics on a per-document version counter; per-character authorship is tracked via run-length encoded runs and updated with an LCP/LCS diff on every edit.
+- `chat_json` in `deepseek.py` accepts truncated JSON: if `json.loads` fails it walks the raw text tracking brackets / strings, splices at the last safe top-level comma, and closes any still-open brackets — so a response cut off at `max_tokens` still parses into a usable (slightly shorter) result instead of 502-ing. Endpoints prone to long output (e.g. `/writing/counter-arguments`) also retry once at a larger budget if the first attempt can't be repaired.

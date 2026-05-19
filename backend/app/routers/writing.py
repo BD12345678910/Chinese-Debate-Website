@@ -2,6 +2,7 @@
 rebut / counter-arguments. All endpoints require authentication."""
 from __future__ import annotations
 
+import logging
 import re
 from typing import Annotated
 from urllib.parse import quote_plus
@@ -10,6 +11,7 @@ import httpx
 from fastapi import APIRouter, Depends, HTTPException, status
 
 from app.auth import current_user
+from app.config import settings
 from app.db import get_conn
 from app.deepseek import DeepSeekError, chat, chat_json
 from app.embeddings import embed_one, to_blob
@@ -31,6 +33,8 @@ from app.models import (
     TextRequest,
 )
 
+
+log = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/writing", tags=["writing"])
 
@@ -145,16 +149,38 @@ async def evaluate(
 # ---------- search evidence ----------
 
 async def _ddg_keyword_search(keywords: str, max_results: int = 8) -> list[EvidenceResult]:
-    """Scrape DuckDuckGo's HTML endpoint. Returns up to `max_results` hits."""
+    """Scrape DuckDuckGo's HTML endpoint. Returns up to `max_results` hits.
+
+    html.duckduckgo.com is blocked from mainland China without a proxy. If the
+    SEARCH_PROXY setting is configured (e.g. socks5://127.0.0.1:33211), every
+    request from this helper is tunneled through it. SOCKS5 support comes from
+    the httpx[socks] extra in pyproject.toml."""
     url = "https://html.duckduckgo.com/html/"
+    client_kwargs: dict = {
+        "timeout": 15,
+        "headers": {"User-Agent": _USER_AGENT},
+        "follow_redirects": True,
+    }
+    proxy = settings.search_proxy.strip()
+    if proxy:
+        client_kwargs["proxy"] = proxy
+        log.info("DDG keyword search routing through proxy=%s", proxy)
     try:
-        async with httpx.AsyncClient(
-            timeout=15, headers={"User-Agent": _USER_AGENT}, follow_redirects=True,
-        ) as client:
+        async with httpx.AsyncClient(**client_kwargs) as client:
             r = await client.post(url, data={"q": keywords})
             html = r.text
     except httpx.HTTPError as e:
-        raise HTTPException(status.HTTP_502_BAD_GATEWAY, f"Search backend error: {e}")
+        log.exception("DuckDuckGo keyword search failed for q=%r", keywords)
+        hint = (
+            "请在 backend/.env 设置 SEARCH_PROXY（例如 socks5://127.0.0.1:33211）后重启后端。"
+            if not proxy
+            else f"已配置代理 {proxy}，但仍然失败 — 检查代理服务是否在线。"
+        )
+        raise HTTPException(
+            status.HTTP_502_BAD_GATEWAY,
+            f"网络关键词搜索失败（{type(e).__name__}: {e}）。html.duckduckgo.com 在中国大陆"
+            f"通常被屏蔽。{hint} 也可改用「语料库 · 自然语言」/「语料库 · 智能证据」模式。",
+        )
 
     # Lightweight regex parsing: each hit lives in a result__body block.
     block_re = re.compile(
@@ -214,7 +240,16 @@ def _retrieve_similar(query: str, k: int = 6) -> list[dict]:
 async def _llm_evidence_search(description: str) -> list[EvidenceResult]:
     """Find evidence for the user's natural-language ask, but only return
     excerpts that appear verbatim in the corpus (anti-hallucination)."""
-    similar = _retrieve_similar(description, k=8)
+    try:
+        similar = _retrieve_similar(description, k=8)
+    except Exception as e:
+        log.exception("Embedding lookup failed for q=%r", description)
+        raise HTTPException(
+            status.HTTP_502_BAD_GATEWAY,
+            f"语义检索失败（{type(e).__name__}: {e}）。多半是 BGE-M3 嵌入模型加载失败 — 若"
+            f"无法访问 huggingface.co，请确认本地缓存存在，并把 backend/.env 里的 HF_OFFLINE "
+            f"设为 true 后重启后端。",
+        )
     if not similar:
         return []
     context = "\n\n---\n\n".join(
@@ -236,7 +271,8 @@ async def _llm_evidence_search(description: str) -> list[EvidenceResult]:
             temperature=0.2, max_tokens=2500,
         )
     except DeepSeekError as e:
-        raise HTTPException(status.HTTP_502_BAD_GATEWAY, f"LLM error: {e}")
+        log.exception("DeepSeek call failed in _llm_evidence_search")
+        raise HTTPException(status.HTTP_502_BAD_GATEWAY, f"DeepSeek 调用失败：{e}")
 
     transcripts = {s["id"]: s["transcript"] for s in similar}
     topics = {s["id"]: s["topic"] for s in similar}
@@ -292,7 +328,16 @@ async def _llm_strict_evidence_search(description: str) -> list[EvidenceResult]:
     """Stricter corpus search that only surfaces excerpts which read as actual
     evidence — data, dated studies, named sources, expert quotes — and rejects
     bare opinions/claims/value judgements."""
-    similar = _retrieve_similar(description, k=10)
+    try:
+        similar = _retrieve_similar(description, k=10)
+    except Exception as e:
+        log.exception("Embedding lookup failed for q=%r", description)
+        raise HTTPException(
+            status.HTTP_502_BAD_GATEWAY,
+            f"语义检索失败（{type(e).__name__}: {e}）。多半是 BGE-M3 嵌入模型加载失败 — 若"
+            f"无法访问 huggingface.co，请确认本地缓存存在，并把 backend/.env 里的 HF_OFFLINE "
+            f"设为 true 后重启后端。",
+        )
     if not similar:
         return []
     context = "\n\n---\n\n".join(
@@ -322,7 +367,8 @@ async def _llm_strict_evidence_search(description: str) -> list[EvidenceResult]:
             temperature=0.1, max_tokens=2500,
         )
     except DeepSeekError as e:
-        raise HTTPException(status.HTTP_502_BAD_GATEWAY, f"LLM error: {e}")
+        log.exception("DeepSeek call failed in _llm_strict_evidence_search")
+        raise HTTPException(status.HTTP_502_BAD_GATEWAY, f"DeepSeek 调用失败：{e}")
 
     transcripts = {s["id"]: s["transcript"] for s in similar}
     topics = {s["id"]: s["topic"] for s in similar}
@@ -354,12 +400,26 @@ async def search_evidence(
     req: EvidenceSearchRequest,
     user: Annotated[dict, Depends(current_user)],
 ):
-    if req.mode == "keyword":
-        results = await _ddg_keyword_search(req.query)
-    elif req.mode == "evidence":
-        results = await _llm_strict_evidence_search(req.query)
-    else:
-        results = await _llm_evidence_search(req.query)
+    log.info("search-evidence mode=%s q=%r", req.mode, req.query)
+    try:
+        if req.mode == "keyword":
+            results = await _ddg_keyword_search(req.query)
+        elif req.mode == "evidence":
+            results = await _llm_strict_evidence_search(req.query)
+        else:
+            results = await _llm_evidence_search(req.query)
+    except HTTPException:
+        # Helpers already logged + crafted a useful detail message; let it pass.
+        raise
+    except Exception as e:
+        # Catch-all so the user gets a 502 with a real reason instead of a bare
+        # 500 from FastAPI's default exception handler. The full traceback is
+        # in the backend log.
+        log.exception("search-evidence unexpected failure mode=%s", req.mode)
+        raise HTTPException(
+            status.HTTP_502_BAD_GATEWAY,
+            f"证据搜索失败（{type(e).__name__}: {e}）。详细堆栈见后端日志。",
+        )
     return EvidenceSearchResponse(mode=req.mode, results=results)
 
 
